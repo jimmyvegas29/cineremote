@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.1.12
+
+- **Connections keep working with newer OpenSSL.** With OpenSSL 3.5 and newer, the first secure packet CineRemote
+  sends grew past the network's 1,500-byte limit, so phones never answered and the connection timed out with
+  "data channel did not open". CineRemote now keeps that packet small. (Thanks to @davidcastilloc.)
+- **Quick disconnect and reconnect is reliable.** Reconnecting a camera right after disconnecting it could leave
+  two connection attempts fighting over the phone: live video with every control greyed out, or a phone that
+  refused connections until its app was restarted. Connections now take turns, and only one runs per phone.
+  (Thanks to @davidcastilloc.)
+
 ## 1.1.11
 
 - **Safer recording starts.** Record all / Record armed now skips cameras that are already recording, and
