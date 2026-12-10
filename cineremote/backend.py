@@ -22,7 +22,10 @@ class CamHandle:
     def __init__(self, key, host, port, name):
         self.key, self.host, self.port, self.name = key, host, port, name
         self.session = None
-        self.task = None              # the one connect loop for this camera (concurrent Future)
+        self.task = None              # active asyncio.Task for _connect (owned by backend.loop)
+        self.gen = 0                  # monotonic generation: invalidates superseded connect loops
+        self._req_gen = 0             # monotonic intent counter for connect/disconnect ordering
+        self._op_lock = None          # asyncio.Lock created lazily on backend.loop
         self.publisher = None
         self.password = None
         self.want_connected = False
@@ -71,6 +74,7 @@ class Backend(QObject):
         self._thread = threading.Thread(target=self._run_loop, name="cineremote-asyncio", daemon=True)
         self._thread.start()
         self._zc = None
+        self._req_lock = threading.Lock()
         self.password_provider = None  # callable(handle) -> password or None (called on GUI side)
         self.vcam = None              # VirtualCameraManager once started
         self.vcam_error = None if vcam_mod.is_installed() else "virtual camera not installed"
@@ -93,11 +97,10 @@ class Backend(QObject):
         handles = list(self.cams.values())
         for h in handles:
             h.want_connected = False
-            if h.task is not None:
-                h.task.cancel()
 
         async def _all():
-            await asyncio.gather(*(self._disconnect(h, user=True) for h in handles), return_exceptions=True)
+            await asyncio.gather(*(self._stop_camera(h, req_gen=None, user=True) for h in handles),
+                                 return_exceptions=True)
         try:
             self.submit(_all()).result(timeout=10)
         except Exception:
@@ -150,7 +153,7 @@ class Backend(QObject):
         h.instances.add(instance)
         h.discovered = True
         self.cameraListChanged.emit()
-        if h.want_connected and (h.task is None or h.task.done()):
+        if h.want_connected:
             self.connect_camera(key)
 
     def _on_lost(self, key, instance):
@@ -191,6 +194,11 @@ class Backend(QObject):
             self.cameraListChanged.emit()
 
     # ------------------------------------------------------------------ sessions
+    def _handle_lock(self, h):
+        if h._op_lock is None:
+            h._op_lock = asyncio.Lock()
+        return h._op_lock
+
     def connect_camera(self, key, password=None):
         h = self.cams[key]
         if password is not None:
@@ -198,47 +206,82 @@ class Backend(QObject):
         if h.password is None:
             self.error.emit(key, "password required")
             return
-        h.want_connected = True
-        if h.task is None or h.task.done():   # exactly one connect loop per camera
-            h.task = self.submit(self._connect(h))
+        with self._req_lock:
+            h._req_gen += 1
+            req_gen = h._req_gen
+            h.want_connected = True
+        self.submit(self._ensure_connect(h, req_gen))
 
     def disconnect_camera(self, key):
         h = self.cams.get(key)
         if h:
-            h.want_connected = False
-            if h.task is not None:
-                h.task.cancel()               # stops a connect that is still retrying
-            self.submit(self._disconnect(h, user=True))
+            with self._req_lock:
+                h._req_gen += 1
+                req_gen = h._req_gen
+                h.want_connected = False
+            self.submit(self._stop_camera(h, req_gen=req_gen, user=True))
 
-    async def _connect(self, h):
+    async def _ensure_connect(self, h, req_gen):
+        # One controller per physical phone: stop any sibling handle sharing (host, port)
+        # (e.g. a manual-IP entry when connecting the mDNS entry, or vice versa).
+        siblings = [other for k, other in list(self.cams.items())
+                    if k != h.key and other.host == h.host and other.port == h.port
+                    and (other.want_connected or other.session is not None or other.task is not None)]
+        for other in siblings:
+            await self._stop_camera(other, req_gen=None, user=True)
+
+        async with self._handle_lock(h):
+            if not h.want_connected or h._req_gen != req_gen:
+                return
+            if h.task is not None and not h.task.done():
+                return
+            h.gen += 1
+            gen = h.gen
+            h.task = asyncio.create_task(self._connect(h, gen))
+
+    async def _stop_camera(self, h, req_gen=None, user=False):
+        async with self._handle_lock(h):
+            if req_gen is None or h._req_gen == req_gen:
+                h.want_connected = False
+            h.gen += 1
+            t = h.task
+            if t is not None and not t.done():
+                t.cancel()
+                try:
+                    await t
+                except (asyncio.CancelledError, Exception):
+                    pass
+            if h.task is t:
+                h.task = None
+            await self._disconnect(h, user=user)
+
+    async def _connect(self, h, gen):
         try:
-            await self._connect_loop(h)
+            await self._connect_loop(h, gen)
         except asyncio.CancelledError:
             pass
         finally:
-            s = h.session
-            if s is not None:
-                await asyncio.shield(s.close())
-                h.session = None
+            if h.task is asyncio.current_task():
+                h.task = None
 
-    async def _connect_loop(self, h):
+    async def _connect_loop(self, h, gen):
         backoff = 2
-        while h.want_connected:
+        while h.want_connected and h.gen == gen:
             if h.demo is not None:
                 from .demo import DemoSession
                 s = DemoSession(h.name, *h.demo)
             else:
                 s = CameraSession(h.host, h.port, h.password, self.controller_name, self.controller_id)
-            s.on_state = lambda st, d, h=h: self._state(h, st, d)
-            s.on_property = lambda f, v, h=h: self._prop(h, f, v)
-            s.on_event = lambda k, m, h=h: self.eventReceived.emit(h.key, k, m)
-            s.on_video = lambda fr, h=h: self._video(h, fr)
-            s.on_audio = lambda fr, h=h: self._audio(h, fr)
+            s.on_state = lambda st, d, h=h, s=s: self._state(h, st, d) if h.session is s else None
+            s.on_property = lambda f, v, h=h, s=s: self._prop(h, f, v) if h.session is s else None
+            s.on_event = lambda k, m, h=h, s=s: self.eventReceived.emit(h.key, k, m) if h.session is s else None
+            s.on_video = lambda fr, h=h, s=s: self._video(h, fr) if h.session is s else None
+            s.on_audio = lambda fr, h=h, s=s: self._audio(h, fr) if h.session is s else None
             h.session = s
             started = time.monotonic()
             try:
                 await s.connect()
-                if not h.want_connected:
+                if not h.want_connected or h.gen != gen:
                     break
                 if h.obs_enabled and h.publisher is None:
                     try:
@@ -246,40 +289,50 @@ class Backend(QObject):
                     except Exception as e:
                         self.error.emit(h.key, f"OBS output unavailable: {e}")
                 ok = await s.start_preview()
-                if not ok and h.want_connected:
+                if not ok and h.want_connected and h.gen == gen:
                     log.warning("%s: no video after StartPreview, asking again", h.name)
                     ok = await s.start_preview()
-                if not ok and h.want_connected:
+                if not ok and h.want_connected and h.gen == gen:
                     # e.g. the phone was still streaming to a previous controller: a connected session
                     # without video is useless, so reconnect instead of sitting on a black monitor
                     self.error.emit(h.key, "camera did not start the video feed - reconnecting")
                     raise SessionError("no video from camera")
-                if not h.want_connected:      # user disconnected while the preview was starting
+                if not h.want_connected or h.gen != gen:      # user disconnected while the preview was starting
                     break
                 if h.vcam_enabled:
                     await self._attach_vcam(h)
                 await self._watch(h, s)
             except asyncio.CancelledError:
+                await asyncio.shield(self._safe_close(s))
+                if h.session is s:
+                    h.session = None
+                    with h.lock:
+                        h.latest = None
                 raise
             except Exception as e:
                 msg = str(e) or e.__class__.__name__
                 if "wrong password" in msg:
                     h.want_connected = False
                     h.password = None
-                self.error.emit(h.key, msg)
-            try:
-                await s.close()
-            except Exception:
-                pass
-            h.session = None
-            with h.lock:
-                h.latest = None               # never show a frozen frame as if it were live
-            if h.want_connected:
+                if h.gen == gen:
+                    self.error.emit(h.key, msg)
+            await self._safe_close(s)
+            if h.session is s:
+                h.session = None
+                with h.lock:
+                    h.latest = None           # never show a frozen frame as if it were live
+            if h.want_connected and h.gen == gen:
                 if time.monotonic() - started > 30:
                     backoff = 2               # the last session was healthy: retry quickly
                 self._state(h, "reconnecting", f"retrying in {backoff}s")
                 await asyncio.sleep(backoff)
                 backoff = min(backoff * 2, 15)
+
+    async def _safe_close(self, s):
+        try:
+            await s.close()
+        except Exception:
+            pass
 
     async def _watch(self, h, s):
         while s.state not in ("disconnected", "error"):
