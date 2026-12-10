@@ -17,6 +17,7 @@ from typing import cast
 
 import av
 from OpenSSL import SSL
+from OpenSSL._util import lib as _ssl_lib
 
 import aiortc.codecs as _codecs
 import aiortc.rtcdtlstransport as _dtls
@@ -42,7 +43,12 @@ class _PatchedSSL:
 
     class Context(SSL.Context):
         def set_cipher_list(self, cipher_list):
-            return super().set_cipher_list(_CIPHERS)
+            res = super().set_cipher_list(_CIPHERS)
+            # OpenSSL 3.5+ enables PQ ML-KEM groups by default, pushing DTLS ClientHello
+            # past aiortc's 1500-byte BIO read and splitting a single DTLS record across UDP packets.
+            if hasattr(_ssl_lib, "SSL_CTX_set1_curves_list"):
+                _ssl_lib.SSL_CTX_set1_curves_list(self._context, b"X25519:P-256:P-384")
+            return res
 
 
 # ---------------------------------------------------------------- H.265 (RFC 7798)
